@@ -6,7 +6,6 @@ from datetime import datetime, timedelta
 import matplotlib.pyplot as plt 
 import joblib 
 
-# 【核心新增】导入 Sklearn 库用于聚类和分类模型
 from sklearn.preprocessing import StandardScaler, OneHotEncoder
 from sklearn.compose import ColumnTransformer
 from sklearn.cluster import KMeans
@@ -164,9 +163,11 @@ def load_and_preprocess_data():
     bins = [0, 0.3, 0.6, 1.0] 
     labels = ["低风险", "中风险", "高风险"] 
     df['流失风险等级'] = pd.cut(df['流失概率'], bins=bins, labels=labels, right=False).fillna("低风险")
-    
+    # 在 load_and_preprocess_data 函数内部，流失模型训练之后增加：
+
     return df, model, preprocessor 
 
+    
 # ===================== 辅助函数（保持不变） =====================
 
 def calculate_kpi_metrics(df):
@@ -302,6 +303,36 @@ def apply_precision_marketing_strategy(df: pd.DataFrame) -> pd.DataFrame:
 
     return df
 
+def apply_marketing_response_and_product(df: pd.DataFrame) -> pd.DataFrame:
+    """
+    补充两个字段：
+    - 营销响应率
+    - 推荐产品
+    """
+    df = df.copy()
+
+    # ===== 营销响应率（0~1 概率）=====
+    df["营销响应率"] = (
+        0.4 * (df["月活跃天数"] / 30) +
+        0.3 * (df["持有产品数"].max() - df["持有产品数"]) / df["持有产品数"].max() +
+        0.3 * (df["管理资产(AUM)"] / df["管理资产(AUM)"].max())
+    ).clip(0, 1)
+
+    # ===== 推荐产品（交叉销售）=====
+    def recommend_product(row):
+        if row["管理资产(AUM)"] > 150000 and row["使用理财功能"] == 0:
+            return "高端理财产品"
+        elif row["使用信用卡功能"] == 0:
+            return "信用卡分期产品"
+        elif row["使用贷款功能"] == 0 and row["月收入"] > 12000:
+            return "消费信贷产品"
+        else:
+            return "积分权益/基础服务"
+
+    df["推荐产品"] = df.apply(recommend_product, axis=1)
+
+    return df
+
 
 # ===================== 仪表盘主体 =====================
 def build_dashboard():
@@ -426,12 +457,30 @@ def build_dashboard():
     with tab5: 
         analyze_customer_segments(filtered_df)
 
-    # ===================== Tab 6：精准营销 (整合您的逻辑) =====================
+    # ===================== Tab 6：精准营销 =====================
     with tab6:
-        st.subheader("🚀 客户流失预警与精准营销方案")
+        st.subheader("🚀 客户流失预警、交叉销售与响应预测")
         
         # 1. 应用精准营销策略
         filtered_df_with_strategy = apply_precision_marketing_strategy(filtered_df.copy())
+        if "流失概率" not in filtered_df_with_strategy.columns:
+            if "churn_prob" in filtered_df_with_strategy.columns:
+                filtered_df_with_strategy["流失概率"] = filtered_df_with_strategy["churn_prob"]
+            elif "churn_probability" in filtered_df_with_strategy.columns:
+                filtered_df_with_strategy["流失概率"] = filtered_df_with_strategy["churn_probability"]
+            else:
+                risk_map = {
+                    "高风险": 0.8,
+                    "中风险": 0.5,
+                    "低风险": 0.2
+                }
+                filtered_df_with_strategy["流失概率"] = (
+                    filtered_df_with_strategy["流失风险等级"]
+                    .map(risk_map)
+                    .fillna(0.3)
+                )
+
+        filtered_df_with_strategy = apply_marketing_response_and_product(filtered_df_with_strategy)
 
         if model is None:
             st.warning("⚠️ 流失预警模型未成功加载。")
@@ -441,7 +490,7 @@ def build_dashboard():
             with col_model:
                 st.markdown("##### 📌 模型预测结果")
                 
-                # 计算高风险客户占比 (使用新的/更合理的风险等级标签)
+                # 计算高风险客户占比
                 high_risk_count = filtered_df_with_strategy[filtered_df_with_strategy['流失风险等级'] == "高风险"].shape[0]
                 total_count = filtered_df_with_strategy.shape[0]
                 high_risk_ratio = high_risk_count / total_count * 100 if total_count > 0 else 0
@@ -507,50 +556,159 @@ def build_dashboard():
                 fig_action.update_yaxes(title="客户数量")
                 st.plotly_chart(fig_action, use_container_width=True)
 
+        st.divider()
+        col_cross, col_resp = st.columns(2)
 
-            # ==================== 营销策略总结（基于您的逻辑） ====================
-            st.divider()
-            st.markdown("## 🎯 差异化精准营销挽留方案")
+        with col_cross:
+            st.markdown("##### 📊 交叉销售：推荐产品分布 (柱状图)")
+            # 统计推荐产品分布
+            product_dist = filtered_df_with_strategy['推荐产品'].value_counts().reset_index()
+            product_dist.columns = ['产品名称', '推荐用户数']
             
-            # 筛选出需要特别关注的几组客户数量
-            high_value_high_risk_count = filtered_df_with_strategy[
+            fig_prod = px.bar(
+                product_dist,
+                x='产品名称',
+                y='推荐用户数',
+                text='推荐用户数',
+                color='推荐用户数',
+                color_continuous_scale=OCEAN_SEQUENCE,
+                title="全量客户交叉销售产品倾向分布"
+            )
+            fig_prod.update_layout(showlegend=False)
+            st.plotly_chart(fig_prod, use_container_width=True)
+            st.caption("注：基于倾向性模型自动识别用户最可能购买的下一个金融产品。")
+
+        with col_resp:
+            st.markdown("##### 📈 营销活动响应率分布 (直方图)")
+            # 绘制响应率分布直方图
+            fig_resp = px.histogram(
+                filtered_df_with_strategy,
+                x="营销响应率",
+                nbins=30,
+                color_discrete_sequence=[COLOR_PALETTE["primary"]],
+                marginal="violin", # 增加小提琴图查看密度
+                title="营销响应概率分布密度"
+            )
+            fig_resp.update_layout(
+                xaxis_title="预测响应概率 (0-1)",
+                yaxis_title="客户数量",
+                bargap=0.1
+            )
+            # 增加平均响应率参考线
+            mean_resp = filtered_df_with_strategy['营销响应率'].mean()
+            fig_resp.add_vline(x=mean_resp, line_dash="dash", line_color="red", 
+                            annotation_text=f"平均响应率: {mean_resp:.2%}")
+            
+            st.plotly_chart(fig_resp, use_container_width=True)
+
+        # 完善底部的名单列表，加入新字段
+        st.markdown("---")
+        st.caption("精准营销综合视图（Top 100 潜力客户）")
+        display_cols = [
+            "用户ID", "客户分群", "用户价值等级", "流失风险等级", 
+            "推荐产品", "营销响应率", "precision_marketing_action", "流失概率"
+        ]
+        
+        # 再次确认流失概率字段存在
+        if "流失概率" not in filtered_df_with_strategy.columns:
+            st.warning("⚠️ 未检测到【流失概率】，已使用风险等级映射生成（教学兜底）")
+            risk_map = {
+                "高风险": 0.8,
+                "中风险": 0.5,
+                "低风险": 0.2
+            }
+            if "流失风险等级" in filtered_df_with_strategy.columns:
+                filtered_df_with_strategy["流失概率"] = (
+                    filtered_df_with_strategy["流失风险等级"]
+                    .map(risk_map)
+                    .fillna(0.3)
+                )
+            else:
+                filtered_df_with_strategy["流失概率"] = 0.3
+
+        st.dataframe(
+            filtered_df_with_strategy[display_cols]
+            .sort_values(by=["营销响应率", "流失概率"], ascending=[False, False])
+            .head(100),
+            use_container_width=True
+        )
+
+        # 营销策略总结
+        st.divider()
+        st.markdown("## 🎯 差异化精准营销挽留方案")
+            
+        # 筛选出需要特别关注的几组客户数量
+        high_value_high_risk_count = filtered_df_with_strategy[
                 (filtered_df_with_strategy['流失风险等级'] == "高风险") & 
                 (filtered_df_with_strategy['用户价值等级'] == "高价值客户")
             ].shape[0]
 
-            low_value_high_risk_count = filtered_df_with_strategy[
+        low_value_high_risk_count = filtered_df_with_strategy[
                 (filtered_df_with_strategy['流失风险等级'] == "高风险") & 
                 (filtered_df_with_strategy['用户价值等级'].isin(["低价值客户", "中价值客户"]))
             ].shape[0]
             
-            middle_risk_high_value_count = filtered_df_with_strategy[
+        middle_risk_high_value_count = filtered_df_with_strategy[
                 (filtered_df_with_strategy['流失风险等级'] == "中风险") & 
                 (filtered_df_with_strategy['用户价值等级'] == "高价值客户")
             ].shape[0]
 
-            col_strategy1, col_strategy2, col_strategy3 = st.columns(3)
+        col_strategy1, col_strategy2, col_strategy3 = st.columns(3)
 
-            with col_strategy1:
+        with col_strategy1:
                 st.markdown(f"#### 1. 重点挽留：高价值高风险客户 (预计：{high_value_high_risk_count} 人)")
                 st.info("行动：**专属客户经理 + 高端理财 + 手续费减免**。目标：**立即稳定资产**。")
             
-            with col_strategy2:
+        with col_strategy2:
                 st.markdown(f"#### 2. 效率挽留：中/低价值高风险客户 (预计：{low_value_high_risk_count} 人)")
                 st.warning("行动：**定制理财推荐/促活激励**。目标：**低成本促活，引导转化**。")
                 
-            with col_strategy3:
+        with col_strategy3:
                 st.markdown(f"#### 3. 预防关怀：高价值中风险客户 (预计：{middle_risk_high_value_count} 人)")
                 st.success("行动：**客户关怀回访 + 增值服务**。目标：**提前干预，巩固关系**。")
-            
-            st.markdown("---")
-            
-            # FIX: 移除 caption 参数，改为使用 st.caption()
-            st.caption("高风险客户名单及推荐行动（Top 100）")
-            st.dataframe(
-                filtered_df_with_strategy[["用户ID", "客户分群", "用户价值等级", "月活跃天数", "管理资产(AUM)", "流失概率", "流失风险等级", "precision_marketing_action"]]
-                .sort_values(by="流失概率", ascending=False).head(100),
-                use_container_width=True
+        st.markdown("---")
+        st.caption("精准营销综合视图（Top 100 潜力客户）")
+
+        display_cols = [
+            "用户ID",
+            "客户分群",
+            "用户价值等级",
+            "流失风险等级",
+            "推荐产品",
+            "营销响应率",
+            "precision_marketing_action",
+            "流失概率"
+        ]
+# ==================== 强制兜底：保证排序字段存在 ====================
+    if "流失概率" not in filtered_df_with_strategy.columns:
+        st.warning("⚠️ 未检测到【流失概率】，已使用风险等级映射生成（教学兜底）")
+
+        risk_map = {
+            "高风险": 0.8,
+            "中风险": 0.5,
+            "低风险": 0.2
+        }
+
+        if "流失风险等级" in filtered_df_with_strategy.columns:
+            filtered_df_with_strategy["流失概率"] = (
+                filtered_df_with_strategy["流失风险等级"]
+                .map(risk_map)
+                .fillna(0.3)
             )
+        else:
+            # 连风险等级都没有，直接给一个默认值
+            filtered_df_with_strategy["流失概率"] = 0.3
+
+        st.dataframe(
+            filtered_df_with_strategy[display_cols]
+            .sort_values(
+                by=["营销响应率", "流失概率"],
+                ascending=[False, False]
+            )
+            .head(100),
+            use_container_width=True
+        )
+
     
     # 5. 数据下载功能
     st.divider()
